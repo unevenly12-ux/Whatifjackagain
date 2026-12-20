@@ -1,0 +1,77 @@
+name: Render video
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+
+# What If You Were the Last Human Alive — 1920x1080, 24 fps, 9528 frames, 397s
+# 20 chunks rendered in parallel, then stitched + mix.mp3 added.
+jobs:
+  render-chunk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        chunk: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project if needed
+        run: |
+          ls -la
+          if [ ! -d growkaz-stickman-studio ]; then unzip -o project*.zip; fi
+          ls -la
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - run: cd growkaz-stickman-studio && npm ci
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('growkaz-stickman-studio/package-lock.json') }}
+      - run: cd growkaz-stickman-studio && npx playwright install --with-deps chromium
+      - name: Render chunk ${{ matrix.chunk }} of 20
+        run: |
+          FROM=$(python3 -c "print(${{ matrix.chunk }} * 397 / 20)")
+          TO=$(python3 -c "print((${{ matrix.chunk }} + 1) * 397 / 20)")
+          echo "chunk ${{ matrix.chunk }}: ${FROM}s -> ${TO}s"
+          cd growkaz-stickman-studio && node render.mjs --project projects/last-human --from $FROM --to $TO --format jpeg --workers 3 --out projects/last-human/build/chunk_${{ matrix.chunk }}.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: growkaz-stickman-studio/projects/last-human/build/chunk_${{ matrix.chunk }}.mp4
+          retention-days: 3
+
+  stitch:
+    needs: render-chunk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip project if needed
+        run: if [ ! -d growkaz-stickman-studio ]; then unzip -o project*.zip; fi
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+      - name: Stitch chunks + add mix.mp3
+        run: |
+          ls -lh chunks/
+          for i in $(seq 0 19); do echo "file '$PWD/chunks/chunk_${i}.mp4'" >> list.txt; done
+          cat list.txt
+          ffmpeg -y -f concat -safe 0 -i list.txt -c copy silent.mp4
+          ffmpeg -y -i silent.mp4 -i growkaz-stickman-studio/projects/last-human/audio/mix.mp3 \
+            -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -shortest last-human.mp4
+          ffprobe -v error -show_entries stream=width,height,r_frame_rate -show_entries format=duration -of default=noprint_wrappers=1 last-human.mp4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: last-human-video
+          path: last-human.mp4
+          retention-days: 7
